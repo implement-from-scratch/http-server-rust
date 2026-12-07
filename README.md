@@ -1,89 +1,99 @@
-# [System Name]
+# HTTP/1.1 Server in Rust
 
-[Brief 1-sentence summary of what this system does.]
+The static file server of [http-server-c](https://github.com/implement-from-scratch/http-server-c), ported to Rust with no crates: one thread, edge-triggered `epoll` and `sendfile` declared with `extern "C"`, a parser whose request borrows the input buffer, and paths that cannot leave the document root. It passes http-server-c's integration tests unchanged. It is an educational implementation, not meant for production use.
+
+```text
+$ ./http_server -p 8080 -r ./site
+Serving /home/me/site on port 8080
+GET / 200
+GET /docs 301
+GET /../etc/passwd 403
+```
 
 ## Architecture Overview
 
-[High-level description of the system components. Explain the main modules, their responsibilities, and how they interact with each other.]
+```text
++-----------+    +-------------+    +----------------------------------+
+| main.rs   | -> | server.rs   | -> | connection.rs                    |
+| options,  |    | epoll loop, |    | read, parse, respond, sendfile,  |
+| signals   |    | timeouts    |    | lingering close                  |
++-----------+    +-------------+    +----------------------------------+
+                        |              |            |             |
+                        v              v            v             v
+                 +-----------+  +-----------+ +-----------+ +-------------+
+                 | sys.rs    |  | parser.rs | | path.rs   | | response.rs |
+                 +-----------+  +-----------+ +-----------+ +-------------+
+```
+
+- **`src/parser.rs`**: one request head from a byte buffer: `Incomplete`, a `Request<'a>` borrowing the buffer, or an error status (400, 413, 414, 431, 501, 505).
+- **`src/path.rs`**: target to clean path (escapes, `.` and `..`, refusing to climb above the root), then `canonicalize` and a component-wise containment check, so symbolic links cannot escape.
+- **`src/response.rs`**: status lines and headers, MIME types, and the `Date` header computed from seconds since 1970.
+- **`src/connection.rs`**: the per-connection state machine: keep-alive, pipelining, skipping request bodies, `sendfile`, lingering close.
+- **`src/server.rs`**, **`src/sys.rs`**, **`src/main.rs`**: the epoll loop and timeout sweep, the system calls, and the command line.
 
 ## Memory Layout
 
-[This is a mandatory section. Use a text-based diagram (ASCII) to show:
-- Pointer relationships
-- Data structure padding
-- Segment usage (stack, heap, etc.)
-- Memory alignment considerations
+```text
+HashMap<RawFd, Connection>   (the map owns every connection)
+   5 -> Connection
+        +---------------------------------------------------------+
+        | stream: TcpStream            closed when dropped        |
+        | input: Box<[u8; 12288]>      [ request | next | free ]  |
+        |         in_len -------------------------------^         |
+        | out: Vec<u8>, out_pos        the response head          |
+        | file: Option<File>           the body; closed when None |
+        | file_offset, file_remaining  where sendfile resumes     |
+        | discard                      request body bytes to skip |
+        | responding, keep_alive, closing, peer_closed            |
+        | last_active: Instant, request_started: Option<Instant>  |
+        +---------------------------------------------------------+
 
-Example format:
+Request<'a> (while parsing; borrows input)
+   method, method_name: &'a [u8], target: &'a [u8], headers: Vec<Header<'a>>,
+   head_length, content_length, keep_alive
 ```
-+------------------+
-| Stack Frame      |
-| - local vars     |
-| - return addr    |
-+------------------+
-| Heap             |
-| - malloc'd data  |
-+------------------+
-```
-]
+
+The input buffer is fixed, so a connection's memory does not grow with what a client sends. File bodies go from the page cache to the socket with `sendfile` and never pass through the process.
 
 ## How it Works
 
-[Step-by-step walkthrough of the primary logic flow. For example:
-- "From Socket Listen to Request Handle"
-- "From Input Parsing to Output Generation"
-- "From Memory Allocation to Deallocation"
-
-Break down the flow into clear, numbered steps that explain the educational core of the system.]
+1. **Accept**: new connections are made non-blocking, registered with `epoll` (edge-triggered), and handled at once in case data came with them.
+2. **Read** until the socket would block, into the fixed input buffer.
+3. **Parse**: incomplete (wait), an error (answer and close), or a request, whose few needed fields are copied out before the buffer changes.
+4. **Resolve** the target to a file inside the root; directories serve `index.html` or redirect to add the slash.
+5. **Respond**: the head from `out`, then the file with `sendfile`, resuming on `EPOLLOUT`.
+6. **Next**: drop the request's bytes and parse again (pipelining), or shut the write side and drain (lingering close).
+7. **Timeouts**: once a second, idle connections close and unfinished requests get 408.
 
 ## Building and Testing
 
-Requires a C11 compiler and `make` (CI runs on Ubuntu). `scripts/setup.sh`
-installs the other tools at the versions CI uses, or use the Dockerfile:
-`make docker-check`, or open the repository in a dev container.
+Linux. Requires a Rust toolchain (stable) and, for the integration tests, Python 3.
 
 ```bash
-make build                # ./app
-make test                 # unit tests: every tests/test_*.c is one program
-make test-one T=example   # one unit test
-make integration-test     # tests/integration.sh against the built program
-make check                # format-check, cppcheck, unit and integration tests
-make sanitize             # tests under AddressSanitizer and UBSan
-make valgrind             # tests and the program under valgrind
-make coverage             # build with --coverage and write .gcov files
-make docker-check         # check and sanitize inside the Dockerfile's image
+make build              # ./http_server (release)
+./http_server -p 8080 -r .
+make test               # unit tests (cargo test)
+make integration-test   # http-server-c's integration tests against ./http_server
+make check              # fmt-check, clippy -D warnings, docs-check, unit and integration tests
+make docker-check       # check inside the Dockerfile's image
 ```
 
-Run `make check` before every pull request. Formatting uses clang-format
-18.1.8 (`pipx install clang-format==18.1.8`), the version CI pins, with the
-rules in `.clang-format`.
+## Documentation
 
-CI (`.github/workflows/ci.yml`) runs clang-format and cppcheck, builds and
-tests with gcc and clang, runs the tests under ASan and UBSan and under
-valgrind, and runs `make docker-check`. `security.yml` runs CodeQL.
-`rust-ci.yml` runs `cargo fmt`, `clippy`, and `cargo test` when the
-repository has a `Cargo.toml`.
+The guide in [docs/](docs/README.md) covers what changes from C to Rust:
 
----
+1. [From C to Rust](docs/01_from_c_to_rust.md)
+2. [Parsing with Borrowed Slices](docs/02_parsing_with_borrowed_slices.md)
+3. [Paths and the Root](docs/03_paths_and_the_root.md)
+4. [Dates Without a Library](docs/04_dates_without_a_library.md)
+5. [sendfile and the Connection](docs/05_sendfile_and_the_connection.md)
+6. [The Event Loop and Timeouts](docs/06_the_event_loop_and_timeouts.md)
+7. [Testing](docs/07_testing.md)
 
-<!--
-Template notes: delete this comment block in your repository.
+## Limitations
 
-Starting a new guide from this template:
-1. Replace src/example.c, src/main.c, include/example.h, and
-   tests/test_example.c with your code. Set TARGET in the Makefile.
-2. Fill in every section above. "Memory Layout" is mandatory.
-3. Write chapters as docs/NN_snake_case_title.md and list them in
-   docs/README.md under "## Part N: ..." headings. The website reads that
-   file to build the guide's roadmap.
-4. For a Rust project, add Cargo.toml and delete ci.yml if there is no C.
-5. Add the repository name to website/config/repos.ts to publish it.
+As in http-server-c: `GET` and `HEAD` only, no request bodies beyond skipping them (no chunked encoding), no `Range` or conditional requests, no TLS, no directory listings. Linux only (`epoll`, `sendfile`).
 
-A guide is done when:
-- `make check`, `make sanitize`, and `make valgrind` pass in CI.
-- Tests fail when the code is wrong: they assert, they cover error paths,
-  and an end-to-end test runs the real program.
-- Every chapter points to the source file it explains, and the code shown
-  in a chapter matches the code in src/.
-- The README describes only commands and features that exist.
--->
+## License
+
+MIT. See [LICENSE](LICENSE).
