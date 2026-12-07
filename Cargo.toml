@@ -1,0 +1,13 @@
+[package]
+name = "http-server-rust"
+version = "0.1.0"
+edition = "2021"
+description = "The http-server-c static file server ported to Rust: epoll and sendfile through FFI, no crates"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "http_server"
+path = "src/main.rs"
+
+[dependencies]
