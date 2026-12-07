@@ -93,4 +93,4 @@ The connection's handling loop parses a request, queues a response, and then rem
                 },
 ```
 
-The C version has the same order of operations, `queue_response` before `conn_consume`, and gets it right by care. Here, swapping the two lines would not compile.
+The C version has the same order of operations, `queue_response` before `conn_consume`, and gets it right by care: if it removed the bytes first, `req.target` would point at the next request. Here, code that changed the buffer and then used the parsed request would not compile, because the request still borrows the buffer; copying the few fields out first is what lets the buffer change.
